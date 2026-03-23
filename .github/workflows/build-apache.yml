@@ -1,0 +1,82 @@
+name: LStack Build All Apache Versions
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apache:
+    name: Compile Apache ${{ matrix.apache_version }}
+    runs-on: ubuntu-latest
+    container:
+      image: debian:10
+    strategy:
+      fail-fast: false
+      matrix:
+        apache_version:
+          - '2.4.54'
+          - '2.4.58'
+          - '2.4.61'
+          - '2.4.62'
+          - '2.4.63'
+
+    steps:
+      - name: Install Build Dependencies
+        run: |
+          sed -i -e 's/deb.debian.org/archive.debian.org/g' \
+                 -e 's|security.debian.org|archive.debian.org/|g' \
+                 -e '/stretch-updates/d' /etc/apt/sources.list
+          echo "Acquire::Check-Valid-Until \"false\";" > /etc/apt/apt.conf.d/10no--check-valid-until
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            build-essential wget curl libpcre3 libpcre3-dev libssl-dev \
+            libapr1-dev libaprutil1-dev tar patchelf
+
+      - name: Download Apache Source
+        run: |
+          wget https://archive.apache.org/dist/httpd/httpd-${{ matrix.apache_version }}.tar.gz
+          tar -zxvf httpd-${{ matrix.apache_version }}.tar.gz
+
+      - name: Configure and Compile
+        run: |
+          cd httpd-${{ matrix.apache_version }}
+          ./configure \
+            --prefix=/etc/apache2 \
+            --enable-so \
+            --enable-ssl \
+            --enable-cgi \
+            --enable-rewrite \
+            --with-z \
+            --with-pcre
+          make -j$(nproc)
+          make install DESTDIR=$(pwd)/output
+
+      - name: Bundle Shared Libraries
+        shell: bash
+        run: |
+          cd httpd-${{ matrix.apache_version }}/output/
+          mkdir -p etc/apache2/bin/lib/shared
+          ldd etc/apache2/bin/httpd | grep "=> /" | awk '{print $3}' | sort -u | while read -r lib; do
+            skip_patterns=("/libc.so." "/libdl.so." "/libpthread.so." "/libm.so." "/ld-linux" "/librt.so." "/libgcc_s.so." "/libresolv.so" "/libnsl.so" "/libutil.so")
+            skip=false
+            for p in "${skip_patterns[@]}"; do [[ "$lib" == *"$p"* ]] && skip=true && break; done
+            $skip || cp "$lib" etc/apache2/bin/lib/shared/ || true
+          done
+          patchelf --force-rpath --set-rpath '$ORIGIN/lib/shared' etc/apache2/bin/httpd || true
+          for so in etc/apache2/bin/lib/shared/*.so*; do
+            [ -f "$so" ] && patchelf --force-rpath --set-rpath '$ORIGIN' "$so" || true
+          done
+          tar -czvf /tmp/apache-${{ matrix.apache_version }}-native-linux-x64.tar.gz .
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apache-v${{ matrix.apache_version }}
+          name: LStack Apache ${{ matrix.apache_version }} Linux x64
+          draft: false
+          prerelease: false
+          files: /tmp/apache-${{ matrix.apache_version }}-native-linux-x64.tar.gz
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
